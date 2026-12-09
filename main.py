@@ -1,14 +1,16 @@
-# BTC Ledger bot v2: confirmed momentum with a breadth check and a
-# failed-breakout exit.
+# BTC Ledger bot v3: confirmed momentum, breadth check, an underwater
+# stop, and a larger position.
 #
 # What it does, per asset (ETH, SOL, RAY quoted in BTC):
 #   - It waits until the asset has risen at least 75 bp over the last
 #     32 candles (8 hours) AND that rise has held for a second straight
 #     candle, AND at least one of the other two assets is also up over
-#     its own last 32 candles. Only then does it buy 25% of holdings.
+#     its own last 32 candles. Only then does it buy 32% of holdings.
 #   - While it holds, it sells everything if the price falls 5% from its
-#     peak since entry, or if it falls 1.5% below the entry price within
-#     the first 8 candles (a breakout that failed at once).
+#     peak since entry. It also sells everything if the price ever falls
+#     1.5% below the entry price, however long it has held: a position
+#     that never takes off is cut early instead of being left to drift
+#     down to the wide stop.
 #   - It never buys in the last 8 steps: a buy that late pays the 0.3%
 #     round-trip fee for at most a few candles of upside.
 #
@@ -17,11 +19,18 @@
 #     on fees. An 8-hour move is the shortest horizon with a real edge.
 #   - A dead-cat bounce in a downtrend can push one asset's 8-hour
 #     return above the threshold. Requiring the move to persist for two
-#     candles and to be shared by another asset filters most bounces,
-#     and the 1.5% failed-breakout exit caps the cost of the ones that
-#     still get through.
+#     candles and to be shared by another asset filters most bounces.
+#   - The underwater stop is what lets the bot hold a larger position.
+#     A 32% buy captures more of a real trend than v2's 25%, but a
+#     larger position also loses more when the entry was wrong. Cutting
+#     any position that falls 1.5% below its entry — at any age, not
+#     just in the first eight candles — caps the cost of a bad entry at
+#     1.5% instead of letting it ride to the 5% trailing stop, so the
+#     bigger size does not cost more in a downtrend or a crash.
 #   - A 5% trailing stop is wide enough that ordinary noise never trips
-#     it in an uptrend, so positions stay on for the whole move.
+#     it in an uptrend, so positions stay on for the whole move. It only
+#     has to cover slow trend breaks, because the underwater stop
+#     handles a position that never got going.
 #
 # The bot is fully causal (it only ever reads candles it has already
 # seen), deterministic (integer arithmetic only, no randomness, no clock,
@@ -44,7 +53,6 @@
 #     rejected sell leaves it still holding).
 #   - peak: the highest close since entry, for the trailing stop.
 #   - entry: the close on the candle the buy filled on.
-#   - age: candles since entry, for the failed-breakout window.
 #   - above: how many consecutive candles the momentum has been at or
 #     above the entry threshold, for the two-candle confirmation.
 # It never needs its BTC balance: the replay sizes every order from total
@@ -60,11 +68,13 @@ MOM_THR_BP = 75    # enter when the N-candle return is at least +75 bp
 CONFIRM = 2        # the return must be at or above the threshold this many
                    # consecutive candles before the buy fires
 STOP_BP = 500      # trailing stop: exit when price falls 500 bp from peak
-FAIL_BP = 150      # failed breakout: exit when price falls 150 bp below entry
-                   # (a breakout that gives back 1.5% in two hours has
-                   # already failed; waiting for 2% only gives back more)
-FAIL_WIN = 8       # ... but only within this many candles of entry
-BUY_PCT = 25       # percent of total holdings per buy
+UNDER_BP = 150     # underwater stop: exit when price falls 150 bp below
+                   # entry, at any age while holding (a position that
+                   # never takes off is cut at 1.5% instead of riding
+                   # down to the wide trailing stop)
+BUY_PCT = 32       # percent of total holdings per buy (three positions
+                   # deploy at most 96%, leaving a 4% BTC buffer so the
+                   # third buy is never rejected for insufficient BTC)
 LATE_STEP = 281    # no new buys once this many distinct steps have been seen
                    # (steps are counted 1-based, so this is the last 8)
 
@@ -72,7 +82,7 @@ HOLD = {"action": "hold"}
 
 
 class View:
-    __slots__ = ("closes", "held", "pending", "peak", "entry", "age", "above")
+    __slots__ = ("closes", "held", "pending", "peak", "entry", "above")
 
     def __init__(self):
         self.closes = []   # closes seen, ints (pBTC per unit)
@@ -80,7 +90,6 @@ class View:
         self.pending = None  # (side, t) of the order decided on the last line
         self.peak = 0      # highest close since entry
         self.entry = 0     # close on the candle the buy filled on
-        self.age = 0       # candles since entry
         self.above = 0     # consecutive candles at or above the threshold
 
 
@@ -145,24 +154,30 @@ def decide(views, step, parsed):
                 view.held = True
                 view.peak = close_px
                 view.entry = close_px
-                view.age = 0
             else:
                 view.held = False
         else:
             view.held = (side == "sell")
+            # A rejected buy leaves the confirmation counter spent: the
+            # bot must see the momentum hold for two fresh candles
+            # before it tries to buy again, instead of firing at once
+            # on a stale count.
+            if side == "buy":
+                view.above = 0
         view.pending = None
 
     view.closes.append(close_px)
     closes = view.closes
 
     if view.held:
-        view.age += 1
         if close_px > view.peak:
             view.peak = close_px
-        # A breakout that gives it all back at once: get out cheap instead
-        # of waiting for the wide stop.
-        if (view.age <= FAIL_WIN
-                and (view.entry - close_px) * 10000 // view.entry >= FAIL_BP):
+        # A position that never took off: cut it at 1.5% below entry
+        # instead of letting it drift down to the wide trailing stop.
+        # This fires at any age, so it also catches a position that
+        # rose a little and then gave it all back. Once the position
+        # is well above entry the trailing stop below fires first.
+        if (view.entry - close_px) * 10000 // view.entry >= UNDER_BP:
             view.pending = ("sell", t)
             view.held = False
             return {"action": "sell", "pct": 100}
@@ -189,7 +204,6 @@ def decide(views, step, parsed):
     view.held = True
     view.peak = close_px
     view.entry = close_px
-    view.age = 0
     return {"action": "buy", "pct": BUY_PCT}
 
 
