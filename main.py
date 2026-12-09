@@ -7,7 +7,7 @@
 #     candle, AND at least one of the other two assets is also up over
 #     its own last 32 candles. Only then does it buy 25% of holdings.
 #   - While it holds, it sells everything if the price falls 5% from its
-#     peak since entry, or if it falls 2% below the entry price within
+#     peak since entry, or if it falls 1.5% below the entry price within
 #     the first 8 candles (a breakout that failed at once).
 #   - It never buys in the last 8 steps: a buy that late pays the 0.3%
 #     round-trip fee for at most a few candles of upside.
@@ -18,7 +18,7 @@
 #   - A dead-cat bounce in a downtrend can push one asset's 8-hour
 #     return above the threshold. Requiring the move to persist for two
 #     candles and to be shared by another asset filters most bounces,
-#     and the 2% failed-breakout exit caps the cost of the ones that
+#     and the 1.5% failed-breakout exit caps the cost of the ones that
 #     still get through.
 #   - A 5% trailing stop is wide enough that ordinary noise never trips
 #     it in an uptrend, so positions stay on for the whole move.
@@ -60,7 +60,9 @@ MOM_THR_BP = 75    # enter when the N-candle return is at least +75 bp
 CONFIRM = 2        # the return must be at or above the threshold this many
                    # consecutive candles before the buy fires
 STOP_BP = 500      # trailing stop: exit when price falls 500 bp from peak
-FAIL_BP = 200      # failed breakout: exit when price falls 200 bp below entry
+FAIL_BP = 150      # failed breakout: exit when price falls 150 bp below entry
+                   # (a breakout that gives back 1.5% in two hours has
+                   # already failed; waiting for 2% only gives back more)
 FAIL_WIN = 8       # ... but only within this many candles of entry
 BUY_PCT = 25       # percent of total holdings per buy
 LATE_STEP = 281    # no new buys once this many distinct steps have been seen

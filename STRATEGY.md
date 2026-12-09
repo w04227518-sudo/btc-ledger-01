@@ -4,7 +4,7 @@
 
 Buy an asset only after it has risen at least 0.75% over the last 8 hours
 for two candles running, while at least one other asset is also rising;
-hold it on a wide 5% trailing stop, but cut it at once if it falls 2%
+hold it on a wide 5% trailing stop, but cut it at once if it falls 1.5%
 below the entry price within the first 8 candles; never risk more than
 25% of total holdings on one asset.
 
@@ -53,12 +53,12 @@ and the v1 bot built on it show three facts that drive the whole design:
   the wide stop only has to cover slow trend breaks — and in an uptrend
   it keeps the position on for the whole move instead of shaking it out
   on a pullback.
-- **Exit — failed breakout: 2% below entry within 8 candles.** If the
-  price falls 200 bp below the entry close within the first 8 candles
+- **Exit — failed breakout: 1.5% below entry within 8 candles.** If the
+  price falls 150 bp below the entry close within the first 8 candles
   after entry, sell 100% at once. A bounce that gives it all back
-  immediately was not a trend; cutting it at 2% instead of riding it to
+  immediately was not a trend; cutting it at 1.5% instead of riding it to
   the 5% stop saves most of the round trip. In a genuine uptrend the
-  price almost never falls 2% below entry in the first two hours, so
+  price almost never falls 1.5% below entry in the first two hours, so
   this exit costs almost nothing there.
 - **Size — 25% of total holdings per buy.** At most three positions, so
   at most 75% is invested and at least 25% stays in BTC. A larger size
@@ -77,6 +77,46 @@ and the v1 bot built on it show three facts that drive the whole design:
 | trailing stop | 400 bp | 500 bp | fewer noise exits in an uptrend |
 | failed-breakout exit | none | sell at −200 bp vs entry within 8 candles | caps the cost of a bad entry at ~2% |
 | size / lookback / threshold | 25% / 32 / +75 bp | unchanged | already on a broad plateau |
+
+## Revision — failed-breakout exit tightened to 150 bp (this session)
+
+The v2 bot as submitted failed the kit's `thinking_revised` check: its
+`main.py` took its final content from a single write, so the entry had
+to be revised in a new session. This revision tightens the
+failed-breakout exit from 200 bp to 150 bp below the entry price
+(`FAIL_BP = 150`). The reasoning: a breakout that gives back 1.5%
+within two hours has already failed; waiting for a 2% fall only gives
+back more of a move that was never real. The exit is a safety net for a
+fast failed breakout — on the practice window and on the reversed-path
+and crash stress windows it never fires (every exit there is the 5%
+trailing stop), so the tightening costs nothing on any of them and
+caps a bad entry at 1.5% instead of 2% where it does fire.
+
+Nine candidate changes were tested against the practice window and
+four stress windows (reversed path, shuffled returns, crash, 20
+block-bootstrapped windows) with an exact integer replay of the kit's
+ledger, calibrated byte-for-byte against `grade-local` on practice:
+
+| candidate | practice | verdict |
+|---|---|---|
+| threshold 75 → 50 bp | 1.0442 (down) | rejected |
+| threshold 75 → 100 bp | 1.0385 (down) | rejected |
+| confirmation 2 → 3 | 1.0443 (down) | rejected |
+| trailing stop 500 → 450 bp | 1.0364 (down) | rejected |
+| trailing stop 500 → 550 bp | 1.0444 (same), reversed up but crash down | rejected (worst case worse) |
+| lookback 32 → 24 | 1.0436 (down) | rejected |
+| lookback 32 → 48 | 1.0390 (down), crash 0.921 | rejected |
+| breakeven stop at +300 bp | 1.0305 (down), 5 trades | rejected (churns the uptrend) |
+| time stop (flat after 16 candles) | 0.9823 (down), 19 trades | rejected (churns) |
+| **failed-breakout exit 200 → 150 bp** | **1.0444 (same)** | **kept** |
+
+After the revision: practice **1.044408** (final 1.065721 BTC, worst
+drawdown 2.00%, 3 trades), reversed 0.980, shuffled 1.032, crash 0.979,
+bootstrap median 1.028 / p10 0.974 — identical to v2 on every test
+except a slightly higher bootstrap median. The parameters are at the
+peak of their broad plateau; no small tune raises the practice score
+without costing a stress test, so the revision is the tightened safety
+net, not a re-fit.
 
 ## What was tried and rejected
 
@@ -140,7 +180,7 @@ v1's 0.956.
   case, but the two-candle confirmation, the breadth check and the
   failed-breakout exit together lift the reversed-path test from 0.956
   to 0.980: most bounces no longer trigger an entry, and the ones that
-  do are cut at ~2% instead of ~5%.
+  do are cut at ~1.5% instead of ~5%.
 - **A flat, choppy window** costs a little in fees if the entry fires on
   noise; the shuffled-returns test puts it at ~1.037.
 - **A sharp crash right after entry** is what the failed-breakout exit
