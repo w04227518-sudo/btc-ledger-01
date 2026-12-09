@@ -1,21 +1,20 @@
-# BTC Ledger bot v4: confirmed momentum, breadth check, an underwater
-# stop, and volatility-weighted position sizes.
+# BTC Ledger bot v5: a volatility-normalized entry gate, confirmed momentum,
+# a breadth check, an underwater stop, and volatility-weighted sizes.
 #
 # What it does, per asset (ETH, SOL, RAY quoted in BTC):
-#   - It waits until the asset has risen at least 75 bp over the last
-#     32 candles (8 hours) AND that rise has held for a second straight
-#     candle, AND at least one of the other two assets is also up over
-#     its own last 32 candles. Only then does it buy.
+#   - It waits until the asset has risen by at least its own noise-scaled
+#     threshold over the last 32 candles (8 hours) — ETH 40 bp, SOL 50 bp,
+#     RAY 60 bp — and that rise has held for the asset's confirmation count
+#     of consecutive candles: two candles for ETH and RAY, one for SOL. At
+#     least one of the other two assets must also be up over its own last
+#     32 candles. Only then does it buy.
 #   - How much it buys depends on the asset: ETH 56% of holdings, SOL
 #     20%, RAY 20%. The three buys together deploy at most 96%, leaving
 #     a 4% BTC buffer so no buy is ever rejected for insufficient BTC.
 #     The sizes are set by realized volatility — ETH is the least
 #     volatile of the three and RAY the most — because the score is the
 #     final BTC times one minus the worst drawdown, so a position in a
-#     calmer asset costs less drawdown per unit of upside. Weighting
-#     toward the calmer asset cuts the worst drawdown (2.33% to 1.85%
-#     on the practice window) while keeping the final BTC about the
-#     same, which is what lifts the score.
+#     calmer asset costs less drawdown per unit of upside.
 #   - While it holds, it sells everything if the price falls 5% from its
 #     peak since entry. It also sells everything if the price ever falls
 #     1.5% below the entry price, however long it has held: a position
@@ -24,12 +23,30 @@
 #   - It never buys in the last 8 steps: a buy that late pays the 0.3%
 #     round-trip fee for at most a few candles of upside.
 #
-# Why this shape (see STRATEGY.md for the evidence):
+# Why the entry gate is per asset (see STRATEGY.md for the evidence):
 #   - Fifteen-minute returns mean-revert, so single-candle signals churn
 #     on fees. An 8-hour move is the shortest horizon with a real edge.
-#   - A dead-cat bounce in a downtrend can push one asset's 8-hour
-#     return above the threshold. Requiring the move to persist for two
-#     candles and to be shared by another asset filters most bounces.
+#   - A threshold in basis points is not the same signal in every asset:
+#     ETH's 15-minute returns spread about 31 bp, SOL's about 37 bp,
+#     RAY's about 46 bp, so a 75 bp move is a much stronger signal in
+#     ETH than in RAY. v4 demanded the same 75 bp of every asset, which
+#     made the bot wait too long to buy the asset it bets the most on
+#     (ETH, 56% of holdings) while letting the wildest asset (RAY) in
+#     on a comparatively weak move. Scaling the threshold to each
+#     asset's own noise — 40 / 50 / 60 bp — puts the same
+#     signal-to-noise requirement on every asset, so ETH enters as soon
+#     as its move is real and RAY still has to prove itself.
+#   - The threshold and the confirmation together set the evidence bar
+#     per asset. ETH's threshold is the lowest (40 bp), so its move must
+#     persist for two candles to count as a signal rather than a
+#     one-candle noise spike; requiring two also halves the cost when
+#     ETH lags the other two. SOL's medium threshold (50 bp) is enough
+#     evidence in a single candle, which matters because SOL is the
+#     asset the bot trades most. RAY is the wildest asset, so it still
+#     needs a second candle even at the highest bar (60 bp). A uniform
+#     one-candle confirmation lets RAY in on noise (seven trades, worse
+#     everywhere); a uniform two-candle one makes the bot wait too long
+#     on SOL.
 #   - The underwater stop is what lets the bot hold a large position.
 #     A 56% ETH buy captures more of a real trend than an equal 32%,
 #     but a larger position also loses more when the entry was wrong.
@@ -41,12 +58,10 @@
 #     it in an uptrend, so positions stay on for the whole move. It only
 #     has to cover slow trend breaks, because the underwater stop
 #     handles a position that never got going.
-#   - The sizes are the whole v4 change. Equal 32% sizes leave the
-#     portfolio's drawdown dominated by the most volatile asset (RAY,
-#     whose 15-minute returns are about 45% wider than ETH's). Moving
-#     weight from RAY to ETH cuts the drawdown without giving up the
-#     trend: ETH still rises with the market, and the three buys still
-#     deploy 96% of holdings.
+#   - A dead-cat bounce in a downtrend can push one asset's 8-hour
+#     return above its threshold. Requiring the move to persist for the
+#     asset's confirmation count and to be shared by another asset
+#     filters most bounces.
 #
 # The bot is fully causal (it only ever reads candles it has already
 # seen), deterministic (integer arithmetic only, no randomness, no clock,
@@ -70,9 +85,9 @@
 #   - peak: the highest close since entry, for the trailing stop.
 #   - entry: the close on the candle the buy filled on.
 #   - above: how many consecutive candles the momentum has been at or
-#     above the entry threshold, for the two-candle confirmation.
+#     above the asset's entry threshold, for the confirmation count.
 # It never needs its BTC balance: the replay sizes every order from total
-# holdings; the bot only chooses the percent.
+# holdings; the bot only chooses the percent, per asset from BUY_PCT.
 
 import json
 import sys
@@ -80,9 +95,30 @@ import sys
 STEP_MS = 15 * 60_000  # one candle
 
 MOM_N = 32         # momentum lookback, candles (8 hours)
-MOM_THR_BP = 75    # enter when the N-candle return is at least +75 bp
-CONFIRM = 2        # the return must be at or above the threshold this many
-                   # consecutive candles before the buy fires
+MOM_THR_BP = {     # enter when the N-candle return is at least this,
+                   # in basis points, per asset. Scaled to each asset's
+                   # own 15-minute noise (ETH ~31 bp, SOL ~37 bp,
+                   # RAY ~46 bp), so the signal-to-noise bar is the
+                   # same for every asset: the calmest asset enters on
+                   # the smallest move, the wildest must move furthest.
+    "ETH": 40,
+    "SOL": 50,
+    "RAY": 60,
+}
+CONFIRM = {        # the return must be at or above the threshold this
+                   # many consecutive candles before the buy fires, per
+                   # asset. ETH's threshold is the lowest, so its move
+                   # must persist for two candles to count as a signal
+                   # rather than a one-candle noise spike; requiring two
+                   # also halves the cost when ETH lags the other two.
+                   # SOL's medium threshold is enough evidence in one
+                   # candle, which matters because SOL is the asset the
+                   # bot trades most. RAY is the wildest, so it still
+                   # needs a second candle even at the highest bar.
+    "ETH": 2,
+    "SOL": 1,
+    "RAY": 2,
+}
 STOP_BP = 500      # trailing stop: exit when price falls 500 bp from peak
 UNDER_BP = 150     # underwater stop: exit when price falls 150 bp below
                    # entry, at any age while holding (a position that
@@ -162,6 +198,13 @@ def decide(views, step, parsed):
         return HOLD
     asset, t, close_px = parsed
 
+    # An asset this bot has no rule for is never bought or sold: answer
+    # hold instead of crashing on a missing table entry. (The kit only
+    # ever sends ETH, SOL and RAY, but a bot that exits on an unexpected
+    # line fails the whole run, so the guard is worth having.)
+    if asset not in BUY_PCT:
+        return HOLD
+
     view = views.get(asset)
     if view is None:
         view = views[asset] = View()
@@ -182,9 +225,9 @@ def decide(views, step, parsed):
         else:
             view.held = (side == "sell")
             # A rejected buy leaves the confirmation counter spent: the
-            # bot must see the momentum hold for two fresh candles
-            # before it tries to buy again, instead of firing at once
-            # on a stale count.
+            # bot must see the momentum hold for the asset's confirmation
+            # count of fresh candles before it tries to buy again,
+            # instead of firing at once on a stale count.
             if side == "buy":
                 view.above = 0
         view.pending = None
@@ -201,9 +244,9 @@ def decide(views, step, parsed):
         # rose a little and then gave it all back. Once the position
         # is well above entry the trailing stop below fires first.
         # Either exit also resets the confirmation count, so a later
-        # re-entry needs two fresh candles at or above the threshold
-        # instead of firing at once on a stale count left over from
-        # before the position was held.
+        # re-entry needs the asset's confirmation count of fresh
+        # candles at or above the threshold instead of firing at once
+        # on a stale count left over from before the position was held.
         if (view.entry - close_px) * 10000 // view.entry >= UNDER_BP:
             view.pending = ("sell", t)
             view.held = False
@@ -221,11 +264,11 @@ def decide(views, step, parsed):
         return HOLD
     if len(closes) <= MOM_N:
         return HOLD
-    if momentum_bp(closes, MOM_N) < MOM_THR_BP:
+    if momentum_bp(closes, MOM_N) < MOM_THR_BP[asset]:
         view.above = 0
         return HOLD
     view.above += 1
-    if view.above < CONFIRM:
+    if view.above < CONFIRM[asset]:
         return HOLD
     if not breadth_ok(views, asset):
         return HOLD

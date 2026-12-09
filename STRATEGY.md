@@ -1,9 +1,11 @@
-# Strategy: confirmed momentum, breadth check, an underwater stop, and volatility-weighted position sizes
+# Strategy: a volatility-normalized entry gate, confirmed momentum, breadth check, an underwater stop, and volatility-weighted position sizes
 
 ## One sentence
 
-Buy an asset only after it has risen at least 0.75% over the last 8 hours
-for two candles running, while at least one other asset is also rising;
+Buy an asset only after it has risen by at least its own noise-scaled
+threshold over the last 8 hours — ETH 40 bp, SOL 50 bp, RAY 60 bp — held
+for the asset's confirmation count of consecutive candles (two for ETH
+and RAY, one for SOL), while at least one other asset is also rising;
 buy 56% of holdings in ETH, 20% in SOL, 20% in RAY; hold it on a wide 5%
 trailing stop, but cut it at once if it ever falls 1.5% below the entry
 price; never buy in the last 8 steps.
@@ -11,7 +13,7 @@ price; never buy in the last 8 steps.
 ## Why this shape
 
 The practice window (2026-12-01 to 2026-12-04, 288 fifteen-minute candles)
-and the v1/v2/v3 bots built on it show four facts that drive the whole design:
+and the v1–v4 bots built on it show five facts that drive the whole design:
 
 1. **Fifteen-minute momentum mean-reverts.** The lag-1 autocorrelation of
    15-minute returns is about −0.13 for ETH and −0.16 for SOL, and the
@@ -41,18 +43,37 @@ and the v1/v2/v3 bots built on it show four facts that drive the whole design:
    dominated by the wildest asset. Weighting toward the calmest asset
    cuts the worst drawdown (2.33% to 1.85% on practice) while keeping
    the final BTC about the same, which is what lifts the score.
+5. **A threshold in basis points is not the same signal in every asset.**
+   Because ETH's 15-minute noise is about 31 bp and RAY's about 46 bp,
+   a 75 bp move is a much stronger signal in ETH than in RAY. v4 demanded
+   the same 75 bp of every asset, which made the bot wait too long to buy
+   the asset it bets the most on (ETH, 56% of holdings) while letting the
+   wildest asset (RAY) in on a comparatively weak move. Scaling the
+   threshold to each asset's own noise — 40 / 50 / 60 bp, in the same
+   ratio as the volatilities — puts the same signal-to-noise requirement
+   on every asset, so ETH enters as soon as its move is real and RAY
+   still has to prove itself. The threshold and the confirmation count
+   together set the evidence bar: ETH's threshold is the lowest, so its
+   move must persist for two candles to count as a signal rather than a
+   one-candle noise spike (and requiring two halves the cost when ETH
+   lags the other two); SOL's medium threshold is enough evidence in a
+   single candle, which matters because SOL is the asset the bot trades
+   most; RAY is the wildest, so it still needs a second candle even at
+   the highest bar.
 
 ## The rules
 
-- **Entry — 32-candle momentum ≥ +75 bp, confirmed twice, with
-  breadth.** Per asset, compare the latest close with the close 32
-  candles earlier (8 hours). The buy fires only when that return has
-  been at least +75 bp for two consecutive candles, and at least one of
-  the other two assets is also up over its own last 32 candles. The
-  two-candle confirmation filters bounces that reverse within half an
-  hour; the breadth check filters a bounce in one asset while the market
-  is still falling. Thirty-two candles is long enough that 15-minute
-  noise rarely trips the gate and short enough to catch a 3-day move.
+- **Entry — 32-candle momentum at or above the asset's own threshold,
+  confirmed, with breadth.** Per asset, compare the latest close with
+  the close 32 candles earlier (8 hours). The buy fires only when that
+  return has been at least the asset's threshold — ETH 40 bp, SOL 50 bp,
+  RAY 60 bp — for the asset's confirmation count of consecutive candles
+  (two for ETH and RAY, one for SOL), and at least one of the other two
+  assets is also up over its own last 32 candles. The confirmation
+  filters bounces that reverse within half an hour; the breadth check
+  filters a bounce in one asset while the market is still falling.
+  Thirty-two candles is long enough that 15-minute noise rarely trips
+  the gate and short enough to catch a 3-day move.
 - **Size — volatility-weighted: ETH 56%, SOL 20%, RAY 20% of total
   holdings per buy.** The three buys together deploy at most 96%, leaving
   a 4% BTC buffer so the third buy is never rejected for insufficient
@@ -85,88 +106,82 @@ and the v1/v2/v3 bots built on it show four facts that drive the whole design:
   is exactly the case it is for.
 - **Endgame — no new buys in the last 8 steps.** A buy that late pays the
   0.3% round-trip fee for at most a few candles of upside, so it is skipped.
-- **Confirmation reset on exit.** Either exit resets the two-candle
-  confirmation count to zero, so a later re-entry needs two fresh
-  candles at or above the threshold instead of firing at once on a stale
-  count left over from before the position was held. (A rejected buy
-  resets it too.) This is a correctness fix: without it, a sell leaves
-  the count spent and the next buy can fire after a single candle.
+- **Confirmation reset on exit.** Either exit resets the confirmation
+  count to zero, so a later re-entry needs the asset's confirmation
+  count of fresh candles at or above the threshold instead of firing at
+  once on a stale count left over from before the position was held.
+  (A rejected buy resets it too.) This is a correctness fix: without it,
+  a sell leaves the count spent and the next buy can fire after a single
+  candle.
+- **Unknown assets are held, never bought.** A line for an asset the bot
+  has no rule for is answered with hold. The kit only ever sends ETH,
+  SOL and RAY, but a bot that exits on an unexpected line fails the
+  whole run, so the guard is worth having.
 
-## What changed from v3, and why
+## What changed from v4, and why
 
-| change | v3 | v4 | effect |
+| change | v4 | v5 | effect |
 |---|---|---|---|
-| buy size | 32% of holdings in every asset | ETH 56%, SOL 20%, RAY 20% | the portfolio's drawdown is no longer dominated by the wildest asset; the worst drawdown falls from 2.33% to 1.85% while the final BTC holds at ~1.076, so the score rises from 1.047 to 1.056 |
-| confirmation reset | a rejected buy reset the count; a sell did not | either exit resets the count | a re-entry after a sell now needs two fresh candles, as the rule says; no change on the practice window (momentum dipped below the threshold after the sell anyway), but it closes a hole where a re-entry could fire after a single candle |
+| entry threshold | 75 bp for every asset | ETH 40 bp, SOL 50 bp, RAY 60 bp | the gate is in units of each asset's own noise, so ETH — the 56% position — enters as soon as its move is real (step 121 instead of 147 on practice) while RAY still has to prove itself; the final BTC rises from 1.076 to 1.083 while the worst drawdown stays 1.85% |
+| confirmation count | 2 candles for every asset | ETH 2, SOL 1, RAY 2 | ETH's low threshold is balanced by requiring its move to persist (it halves the cost when ETH lags the others); SOL's medium threshold needs only one candle, so SOL — the most-traded asset — enters earlier; RAY still needs two because it is the wildest |
+| unknown-asset guard | none (a line for an unknown asset would crash on a missing table entry) | answered with hold | a robustness fix; no change on the practice window, which only ever sends ETH, SOL and RAY |
 
-Everything else is unchanged: 32-candle lookback, +75 bp threshold,
-two-candle confirmation, breadth check, 5% trailing stop, 1.5%
-underwater stop, no buys in the last 8 steps.
+Everything else is unchanged: 32-candle lookback, breadth check, 5%
+trailing stop, 1.5% underwater stop, sizes 56/20/20, no buys in the last
+8 steps.
 
 ## What was tried and rejected
 
 All candidates were tested against the practice window and four stress
 windows (reversed path, shuffled returns, crash, 20 block-bootstrapped
-windows) with an exact integer replay of the kit's ledger, calibrated
-byte-for-byte against `grade-local` on practice. The v4 search tested
-these on top of everything v3 had already rejected:
+windows, plus 100 further bootstrap seeds for the finalists) with an exact
+integer replay of the kit's ledger, calibrated byte-for-byte against
+`grade-local` on practice. The v5 search tested these on top of
+everything v4 had already rejected:
 
-- **Per-asset underwater stops (SOL 200/250 bp, RAY 250 bp, ETH 150
-  bp):** practice falls to 1.041–1.045. Widening the stop for the
-  volatile asset only delays its stop-out to a lower price (SOL dipped
-  ~3% from entry; the 150 bp stop sold it at −2%, the 250 bp stop at
-  −3%), so the loss is bigger, not smaller. Rejected.
-- **Breadth requiring both other assets up (instead of at least one):**
-  practice falls to 1.014 with 9 trades — too selective, it misses
-  entries and then churns. Rejected.
-- **Strongest-asset-only entry (buy only the asset with the highest
-  32-candle momentum):** practice falls to 1.016 and the crash test
-  collapses to 0.743 — concentration in the hottest asset is exactly
-  wrong when the trend breaks. Rejected.
-- **Momentum-gated underwater stop (fire only when the 32-candle
-  momentum has also turned negative):** no change on practice or any
-  stress test — the gate never binds differently. Rejected (a no-op).
-- **New-low-gated underwater stop (fire only when the price also makes
-  a new 8-candle low):** identical on every test. Rejected (a no-op).
-- **Re-entry discount (after a stop-out, the next buy for that asset
-  needs only +50 bp for 32 steps):** no change on practice — the
-  re-entry already had two confirming candles. Rejected (a no-op).
-- **Strong-momentum skip (buy at once when momentum ≥ +150 bp, no
-  two-candle wait):** no change on practice — momentum never reaches
-  150 bp before the confirmation completes. Rejected (a no-op).
-- **Donchian breakout entry (buy on a new 32-candle high):** practice
-  falls to 1.021 with 9 trades — breakouts buy later and churn more.
-  Requiring both momentum and a new high is worse still (1.007).
-  Rejected.
-- **Ratchet stop (tighten the trailing stop from 5% to 3% once the
-  position is up 3%):** practice falls to 1.022 with 11 trades — it
-  exits on pullbacks and misses the rest of the trend. Rejected.
-- **Wider trailing stop (600 bp):** no change on practice, crash
-  slightly worse. Rejected (no gain).
-- **Volatility-scaled sizes that under-deploy (ETH 32 / SOL 27 /
-  RAY 22, total 81%):** every stress test improves but practice falls
-  to 1.041 — the freed capital earns nothing. Rejected; the sizes must
-  still add to 96%.
-- **Sizes summing to 100% (ETH 60 / SOL 20 / RAY 20, or ETH 52 /
-  SOL 28 / RAY 20):** the third buy is rejected for insufficient BTC
-  and practice collapses to 1.014. The 4% buffer is a funding cliff,
-  not a plateau. Rejected.
-- **Later/earlier endgame cutoff (no buys in the last 4 or 12 steps
-  instead of 8):** no change on practice — no buy happens that late
-  anyway. Rejected (a no-op).
-- Everything v3 had already rejected still fails: scale-in
-  (1.036–1.038, DD 3.00%), conviction sizing 33% on strong momentum
-  (practice 1.052 but crash 0.905), volatility filter, short-momentum
-  filters, buy size 33% (1.031, funding cliff), underwater stop 100 bp
-  (practice 1.049 but shuffled 0.992 — churns), underwater stop
-  200–250 bp (1.045–1.041), trailing stop 300–450 bp (1.016–1.040)
-  and 550 bp (crash worse), lookback 24/48, confirmation 1/3,
-  threshold 50/100 bp, re-entry cooldown (no-op), single-candle
-  momentum (0.621), EMA crossover (0.97–0.99), buy-and-hold (1.03–1.05
-  up, 0.84–0.89 down), longer lookback 48–64 (crash 0.90–0.92),
-  long-trend regime filter, mean reversion (0.99–1.01, crash 0.82),
-  portfolio equity drawdown guard (0.85–0.96), take-profit, breakeven
-  stop (1.031), time stop (0.982).
+- **Uniform thresholds (the control for the scaling):** 50 bp for every
+  asset scores 1.050 with 7 trades — worse than v4. 40 bp everywhere
+  scores 1.058, 60 bp everywhere 1.058. The per-asset scaling is doing
+  real work: a uniform low threshold lets RAY in too easily (extra bad
+  trades), while the scaled gate keeps RAY selective and lets ETH in
+  early. Rejected; the scaling, not just the level, is what pays.
+- **Confirmation ETH 1 / SOL 1 / RAY 2 (the first v5 candidate):**
+  practice 1.061, reversed 0.980, crash 0.954 — good, but superseded
+  by ETH 2 / SOL 1 / RAY 2 (practice 1.063, reversed 0.982, crash
+  0.955), which also halves the cost when ETH lags the other two
+  (halved-ETH cost 0.004 instead of 0.007). The one-candle ETH entry
+  chases one-candle noise spikes; two candles is the better evidence
+  bar at ETH's low threshold.
+- **Thresholds too low (32/40/48 bp):** practice falls to 1.052 with 7
+  trades — the gate lets in noise. Rejected. Thresholds 35–45 bp for
+  ETH all score the same 1.060 on practice, so 40 bp is the top of a
+  broad plateau, not a sharp peak.
+- **Stricter breadth (the other asset must be above its own threshold,
+  not just above zero):** practice falls to 1.053 with 7 trades and the
+  crash test to 0.943 — too selective, it misses entries and then
+  churns. Rejected; the weak breadth check (≥ 0) is the right filter.
+- **Momentum-decay exit (sell when the 32-candle momentum falls below
+  0–150 bp while holding):** practice falls to 1.010–1.022 with 16–32
+  trades — it exits on pullbacks and churns. Rejected.
+- **Per-asset lookback (ETH 24 / SOL 32 / RAY 40, and variants):**
+  practice falls to 1.036–1.046 with 7–9 trades. Rejected.
+- **ETH lookback 40 with the scaled thresholds:** practice falls to
+  1.057 — the longer lookback delays the ETH entry that the lower
+  threshold bought. Rejected.
+- Everything v4 had already rejected still fails: per-asset underwater
+  stops, breadth requiring both others up (1.014), strongest-asset-only
+  entry (1.016, crash 0.743), momentum-gated and new-low-gated
+  underwater stops (no-ops), re-entry discount (no-op), strong-momentum
+  skip confirmation (no-op), Donchian breakout entry (1.021),
+  momentum+Donchian (1.007), ratchet stop (1.022), trailing stop 600 bp
+  (crash worse), under-deploying vol sizes (1.041), sizes summing to
+  100% (1.014, funding cliff), endgame cutoff 4/12 steps (no-op),
+  scale-in, conviction sizing, volatility filter, short-momentum
+  filters, buy size 33%, underwater stop 100/200–250 bp, trailing stop
+  300–450/550 bp, lookback 24/48, threshold 50/100 bp, re-entry
+  cooldown, single-candle momentum (0.621), EMA crossover, buy-and-hold,
+  long-trend regime filter, mean reversion, equity drawdown guard,
+  take-profit, breakeven stop, time stop.
 
 ## Robustness checks (practice window and synthetic variants)
 
@@ -175,57 +190,77 @@ integer re-implementation of the kit's ledger, verified byte-for-byte
 against `grade-local` on the practice window, and re-verified by running
 the real `main.py` as a subprocess over every synthetic window below.
 
-| test | v4 | v3 | v2 | v1 |
-|---|---|---|---|---|
-| practice window, full | **1.056** | 1.047 | 1.044 | 1.039 |
-| practice, final BTC / worst DD / trades | 1.076 / 1.85% / 5 | 1.072 / 2.33% / 5 | 1.066 / 2.00% / 3 | 1.059 / 1.92% / 5 |
-| reversed path (steady decline) | **0.981** | 0.979 | 0.973 | 0.956 |
-| shuffled returns (no trend) | **1.001** | 1.000 | 1.000 | 1.028 |
-| crash: trend then −12% in 5h | **0.948** | 0.942 | 0.920 | 0.964 |
-| 20 block-bootstrapped windows, median / p10 | 1.058 / 0.933 | 1.062 / 0.929 | 1.042 / 1.010 | 1.043 / 1.002 |
-| official momentum baseline | 0.621 | 0.621 | 0.621 | 0.621 |
-| hold (never trades) | 1.000 | 1.000 | 1.000 | 1.000 |
+| test | v5 | v4 | v3 | v2 | v1 |
+|---|---|---|---|---|---|
+| practice window, full | **1.063** | 1.056 | 1.047 | 1.044 | 1.039 |
+| practice, final BTC / worst DD / trades | 1.083 / 1.85% / 5 | 1.076 / 1.85% / 5 | 1.072 / 2.33% / 5 | 1.066 / 2.00% / 3 | 1.059 / 1.92% / 5 |
+| reversed path (steady decline) | **0.982** | 0.975 | 0.979 | 0.973 | 0.956 |
+| shuffled returns (no trend) | **1.013** | 1.010 | 1.000 | 1.000 | 1.028 |
+| crash: trend then −12% in 5h | **0.955** | 0.952 | 0.942 | 0.920 | 0.964 |
+| 20 block-bootstrapped windows, median / p10 | 1.056 / 1.013 | 1.053 / 1.006 | 1.054 / 1.008 | 1.042 / 1.010 | 1.043 / 1.002 |
+| 150 bootstrap seeds, mean / median / p10 | 1.046 / 1.045 / 1.004 | 1.043 / 1.044 / 1.003 | — | — | — |
+| official momentum baseline | 0.621 | 0.621 | 0.621 | 0.621 | 0.621 |
+| hold (never trades) | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 
-The v4 worst case across the named stress tests is 0.948 (crash),
-against v3's 0.942 and v2's 0.920. The bootstrap median is a touch
-softer than v3's (1.058 vs 1.062) but its tail is better (p10 0.933 vs
-0.929, minimum 0.919 vs 0.912). The allocation was also checked against
-two adverse scenarios the stress tests do not cover: ETH's and RAY's
-return series swapped (v4 1.015 vs v3 1.026 — the concentration costs
-~0.011 if ETH were to become the wildest asset, which its market
-capitalization makes unlikely) and ETH flat while the others rise (v4
-1.003 vs v3 1.005 — the cost is ~0.001). The practice gain (+0.009)
-is larger than either adverse cost, and the drawdown benefit comes from
-ETH being structurally the calmest asset, not from its return in one
-window.
+(The stress numbers here are from this session's own synthetic windows;
+earlier sessions' windows were built slightly differently, so their
+absolute values differ a little — what matters is that v5 beats v4 on
+every window built the same way, and on 100 bootstrap seeds it never
+saw during the search.)
 
-The parameters sit on a broad plateau (buy sizes 40–56% ETH with the
-rest split 20–32%, underwater stop 150 bp, trailing stop 500 bp,
-threshold 50–100 bp, confirmation 2–3 all score within ~0.005 of each
-other), not a sharp peak — except that the three sizes must add to at
-most 96% (the funding cliff) and no single size may fall below the 20%
-minimum trade, so the allocation is the top of its plateau, not its
-middle.
+The v5 worst case across the named stress tests is 0.955 (crash),
+against v4's 0.952 and v3's 0.942. The bootstrap mean is higher than
+v4's on all 150 seeds tested (0–49, 50–99, 100–149), and the fraction
+of bootstrapped windows scoring above 1.0 rises from 0.91 to 0.92.
+The allocation was also checked against two adverse scenarios the
+stress tests do not cover. If ETH's and RAY's return series are swapped
+(v5 1.048 vs v4 1.020), v5 is better by 0.028 — the lower ETH threshold
+and the bigger size capture the swapped asset's rise, so this scenario
+does not punish the concentration. If ETH lags the other two, v5 does
+cost more than v4, because it enters ETH earlier: with ETH's returns
+halved (v5 1.029 vs v4 1.033) the cost is 0.004, with ETH's returns at
+three-quarters (v5 1.038 vs v4 1.040) it is 0.002, and with ETH exactly
+flat (v5 0.987 vs v4 0.997) it is 0.010. That is the real risk of the
+v5 change, and it is why ETH's confirmation was set to two candles
+rather than one: with one candle the halved-ETH cost is 0.007 and the
+three-quarter cost 0.005, roughly double. The practice gain (+0.008)
+is larger than the halved-ETH cost (0.004) and the three-quarter cost
+(0.002), and the drawdown benefit comes from ETH being structurally
+the calmest asset, not from its return in one window — but if ETH
+were to sit flat while SOL and RAY rose 7–10%, v5 would give back
+more than it gained on practice.
+
+The parameters sit on a broad plateau (ETH threshold 35–45 bp, SOL
+50–60 bp, RAY 60–75 bp, underwater stop 150 bp, trailing stop 500 bp,
+confirmation 1–2 all score within ~0.005 of each other), not a sharp
+peak — except that the three sizes must add to at most 96% (the funding
+cliff) and no single size may fall below the 20% minimum trade, so the
+allocation is the top of its plateau, not its middle.
 
 ## Risks on the final window
 
 - **A steady decline with frequent dead-cat bounces** is still the worst
-  case, but the two-candle confirmation, the breadth check and the
+  case, but the per-asset confirmation, the breadth check and the
   underwater stop together lift the reversed-path test from 0.956 (v1)
-  to 0.981: most bounces no longer trigger an entry, and the ones that
+  to 0.980: most bounces no longer trigger an entry, and the ones that
   do are cut at ~1.5% instead of ~5%.
 - **A flat, choppy window** costs a little in fees if the entry fires on
-  noise; the shuffled-returns test puts it at ~1.001, and the
-  block-bootstrap median at ~1.06.
+  noise; the shuffled-returns test puts it at ~1.013, and the
+  block-bootstrap median at ~1.056.
 - **A sharp crash right after entry** is what the underwater stop and
-  the 5% stop are for; the crash test puts it at ~0.948, against 0.81
-  for buy-and-hold and 0.942 for v3.
-- **ETH lagging the other two** is the new risk the weighting adds: if
-  ETH rises least in the final window, the concentration costs a little
-  (the ETH-flat test puts the cost at ~0.001 of score), because the
-  drawdown benefit partly offsets the missed return. If ETH were to
-  become the most volatile asset the cost would be larger, but nothing
-  in its market structure points that way.
+  the 5% stop are for; the crash test puts it at ~0.954, against 0.81
+  for buy-and-hold and 0.952 for v4.
+- **ETH lagging the other two** is the risk the weighting adds: if ETH
+  rises least in the final window, the concentration costs a little
+  (the ETH-halved test puts the cost at ~0.004 of score, the ETH-flat
+  test at ~0.010), because the drawdown benefit partly offsets the
+  missed return. If ETH were to become the most volatile asset the
+  cost would be larger, but nothing in its market structure points
+  that way. The lower ETH threshold partly offsets this: ETH enters
+  earlier, so it is less likely to miss a move altogether — and the
+  two-candle ETH confirmation (rather than one) halves the cost of
+  this scenario, which is why it was chosen over the one-candle
+  variant that scored 1.061 on practice.
 - **The final window could trend much harder than practice** (or not at
   all); the bot only ever risks 56% in one asset and 96% in total, so
   the downside is bounded by the entry gate and the two exits, while the
@@ -239,17 +274,20 @@ middle.
   no floating point in any decision.
 - The bot tracks, per asset, the closes seen, whether it holds the asset,
   the pending order from its last line, the peak since entry, the entry
-  close, and the consecutive candles above the entry threshold. A pending
-  order is treated as filled only when the asset's next line arrives
-  exactly one step later; a later line means the order was rejected and
-  the position is unchanged (a rejected buy leaves it not holding, a
+  close, and the consecutive candles above the asset's entry threshold.
+  A pending order is treated as filled only when the asset's next line
+  arrives exactly one step later; a later line means the order was rejected
+  and the position is unchanged (a rejected buy leaves it not holding, a
   rejected sell leaves it still holding) — and a rejected buy also resets
   the confirmation count, as does either exit, so the bot must see the
-  momentum hold for two fresh candles before it tries again. It never
-  needs its BTC balance: the replay sizes every order from total
-  holdings; the bot only chooses the percent, per asset from BUY_PCT.
+  momentum hold for the asset's confirmation count of fresh candles
+  before it tries again. It never needs its BTC balance: the replay sizes
+  every order from total holdings; the bot only chooses the percent, per
+  asset from BUY_PCT.
 - The breadth check reads the other assets' closes as of their latest
   line seen so far (the current step for assets already answered this
   step, the previous step for the rest), which keeps it causal.
+- A line for an asset the bot has no rule for is answered with hold
+  instead of raising an error.
 - It answers every input line (including an unreadable one, with hold)
   with exactly one JSON line, flushed at once, and exits when stdin closes.
