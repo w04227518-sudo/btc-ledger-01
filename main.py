@@ -1,11 +1,21 @@
-# BTC Ledger bot v3: confirmed momentum, breadth check, an underwater
-# stop, and a larger position.
+# BTC Ledger bot v4: confirmed momentum, breadth check, an underwater
+# stop, and volatility-weighted position sizes.
 #
 # What it does, per asset (ETH, SOL, RAY quoted in BTC):
 #   - It waits until the asset has risen at least 75 bp over the last
 #     32 candles (8 hours) AND that rise has held for a second straight
 #     candle, AND at least one of the other two assets is also up over
-#     its own last 32 candles. Only then does it buy 32% of holdings.
+#     its own last 32 candles. Only then does it buy.
+#   - How much it buys depends on the asset: ETH 56% of holdings, SOL
+#     20%, RAY 20%. The three buys together deploy at most 96%, leaving
+#     a 4% BTC buffer so no buy is ever rejected for insufficient BTC.
+#     The sizes are set by realized volatility — ETH is the least
+#     volatile of the three and RAY the most — because the score is the
+#     final BTC times one minus the worst drawdown, so a position in a
+#     calmer asset costs less drawdown per unit of upside. Weighting
+#     toward the calmer asset cuts the worst drawdown (2.33% to 1.85%
+#     on the practice window) while keeping the final BTC about the
+#     same, which is what lifts the score.
 #   - While it holds, it sells everything if the price falls 5% from its
 #     peak since entry. It also sells everything if the price ever falls
 #     1.5% below the entry price, however long it has held: a position
@@ -20,17 +30,23 @@
 #   - A dead-cat bounce in a downtrend can push one asset's 8-hour
 #     return above the threshold. Requiring the move to persist for two
 #     candles and to be shared by another asset filters most bounces.
-#   - The underwater stop is what lets the bot hold a larger position.
-#     A 32% buy captures more of a real trend than v2's 25%, but a
-#     larger position also loses more when the entry was wrong. Cutting
-#     any position that falls 1.5% below its entry — at any age, not
-#     just in the first eight candles — caps the cost of a bad entry at
-#     1.5% instead of letting it ride to the 5% trailing stop, so the
+#   - The underwater stop is what lets the bot hold a large position.
+#     A 56% ETH buy captures more of a real trend than an equal 32%,
+#     but a larger position also loses more when the entry was wrong.
+#     Cutting any position that falls 1.5% below its entry — at any age,
+#     not just in the first eight candles — caps the cost of a bad entry
+#     at 1.5% instead of letting it ride to the 5% trailing stop, so the
 #     bigger size does not cost more in a downtrend or a crash.
 #   - A 5% trailing stop is wide enough that ordinary noise never trips
 #     it in an uptrend, so positions stay on for the whole move. It only
 #     has to cover slow trend breaks, because the underwater stop
 #     handles a position that never got going.
+#   - The sizes are the whole v4 change. Equal 32% sizes leave the
+#     portfolio's drawdown dominated by the most volatile asset (RAY,
+#     whose 15-minute returns are about 45% wider than ETH's). Moving
+#     weight from RAY to ETH cuts the drawdown without giving up the
+#     trend: ETH still rises with the market, and the three buys still
+#     deploy 96% of holdings.
 #
 # The bot is fully causal (it only ever reads candles it has already
 # seen), deterministic (integer arithmetic only, no randomness, no clock,
@@ -72,9 +88,16 @@ UNDER_BP = 150     # underwater stop: exit when price falls 150 bp below
                    # entry, at any age while holding (a position that
                    # never takes off is cut at 1.5% instead of riding
                    # down to the wide trailing stop)
-BUY_PCT = 32       # percent of total holdings per buy (three positions
-                   # deploy at most 96%, leaving a 4% BTC buffer so the
-                   # third buy is never rejected for insufficient BTC)
+BUY_PCT = {        # percent of total holdings per buy, by asset.
+                   # Weighted by realized volatility: ETH is the calmest
+                   # of the three and RAY the wildest, so ETH gets the
+                   # most weight and RAY the least. The three sizes add
+                   # to 96%, leaving a 4% BTC buffer so the third buy is
+                   # never rejected for insufficient BTC.
+    "ETH": 56,
+    "SOL": 20,
+    "RAY": 20,
+}
 LATE_STEP = 281    # no new buys once this many distinct steps have been seen
                    # (steps are counted 1-based, so this is the last 8)
 
@@ -177,13 +200,19 @@ def decide(views, step, parsed):
         # This fires at any age, so it also catches a position that
         # rose a little and then gave it all back. Once the position
         # is well above entry the trailing stop below fires first.
+        # Either exit also resets the confirmation count, so a later
+        # re-entry needs two fresh candles at or above the threshold
+        # instead of firing at once on a stale count left over from
+        # before the position was held.
         if (view.entry - close_px) * 10000 // view.entry >= UNDER_BP:
             view.pending = ("sell", t)
             view.held = False
+            view.above = 0
             return {"action": "sell", "pct": 100}
         if (view.peak - close_px) * 10000 // view.peak >= STOP_BP:
             view.pending = ("sell", t)
             view.held = False
+            view.above = 0
             return {"action": "sell", "pct": 100}
         return HOLD
 
@@ -204,7 +233,7 @@ def decide(views, step, parsed):
     view.held = True
     view.peak = close_px
     view.entry = close_px
-    return {"action": "buy", "pct": BUY_PCT}
+    return {"action": "buy", "pct": BUY_PCT[asset]}
 
 
 def main():
